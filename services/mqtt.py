@@ -234,9 +234,9 @@ class MQTT(Service):
             logger.error("No devices/topics found so no need to start MQTT service")
     
 
-    def device(self, topic: str, protocol: str = None, process_same_value_events = None) -> MQTTDevice:
+    def device(self, topic: str, protocol: str = None, process_same_value_events = None, retain = False) -> MQTTDevice:
         protocol = self.protocols.get(protocol) if protocol is not None else {"state_suffix": "", "command_suffix": "", "states": [], "commands": []}
-        return MQTTDevice(self, topic, protocol, process_same_value_events=process_same_value_events)
+        return MQTTDevice(self, topic, protocol, retain=retain, process_same_value_events=process_same_value_events)
         
     def send(self, topic: str, message: str, retain = False):
         logger.debug("Sending MQTT command: topic=%s message=%s", topic, message)
