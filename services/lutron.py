@@ -124,6 +124,62 @@ class LutronPattern(LutronConnector):
             self.set(value, act=False)
             return True
         
+class LutronPulse(LutronConnector):
+    """Momentary output: any set() switches the output on, then off again after `seconds`.
+
+    Used for the gate door (device 329). Homebridge also re-locks it after 5 s (offtimer); doing it
+    here as well means the gate never stays unlocked if Homebridge is down."""
+    def __init__(self, lutron: 'Lutron', device_id: int, seconds: float = 5):
+        super().__init__(name=f"LutronPulse<{device_id}, {seconds}s>", process_same_value_events=True)
+        self.lutron = lutron
+        self.device_id = device_id
+        self.seconds = seconds
+        self._timer: Optional[threading.Timer] = None
+
+    def _set_action(self, value) -> None:
+        logger.info("Pulsing Lutron device %s for %ss", self.device_id, self.seconds)
+        if self._timer:
+            self._timer.cancel()
+        self.lutron.send_command(f"#OUTPUT,{self.device_id},1,100")
+        self._timer = threading.Timer(self.seconds, self._off)
+        self._timer.daemon = True
+        self._timer.start()
+
+    def _off(self) -> None:
+        self._timer = None
+        try:
+            self.lutron.send_command(f"#OUTPUT,{self.device_id},1,0")
+        except Exception as e:
+            logger.error("Could not switch Lutron device %s off again: %s", self.device_id, e)
+
+
+class LutronKeypadSwitch(LutronConnector):
+    """A keypad button that toggles something, with its LED showing the state (e.g. 'Keep Gate
+    Unlocked'). set(True/False) presses the button only if the LED isn't already in that state;
+    the value follows the LED (~DEVICE,<keypad>,<led>,9,<0|1>)."""
+    def __init__(self, lutron: 'Lutron', keypad_id: int, button_id: int, led_id: int):
+        super().__init__(name=f"LutronKeypadSwitch<{keypad_id}, {button_id}, led {led_id}>")
+        self.lutron = lutron
+        self.keypad_id = keypad_id
+        self.button_id = button_id
+        self.led_id = led_id
+        self.lutron.register_handler(self)
+
+    def _set_action(self, value) -> None:
+        logger.info("Pressing keypad %s button %s to turn %s", self.keypad_id, self.button_id, "on" if value else "off")
+        self.lutron.send_command(f"#DEVICE,{self.keypad_id},{self.button_id},3")
+        self.lutron.send_command(f"#DEVICE,{self.keypad_id},{self.button_id},4")
+
+    def on_connect(self) -> None:
+        # ask for the LED's current state; the answer comes back as a normal LED event
+        self.lutron.send_command(f"?DEVICE,{self.keypad_id},{self.led_id},9")
+
+    def process_event(self, line: str) -> None:
+        if m := re.match(rf"~DEVICE,{self.keypad_id},{self.led_id},9,(\d)", line):
+            self.set(m.group(1) == "1", act=False)
+            return True
+
+
 class Lutron(Service):
     def __init__(self, host: str, port: int, username: str, password: str):
         """Initialize a Lutron connection."""
@@ -161,6 +217,9 @@ class Lutron(Service):
             
             # Enable monitoring for sysvars
             self.send_command("#MONITORING,10,1")
+            for handler in self._handlers:
+                if hasattr(handler, "on_connect"):
+                    handler.on_connect()
             return True
         except Exception as e:
             logger.error("Failed to connect: %s", e)
@@ -236,6 +295,12 @@ class Lutron(Service):
         """Create and return a new LutronKeypad instance for the given keypad and button IDs."""
         return LutronKeypad(self, keypad_id, button_id)
     
+    def pulse(self, device_id: int, seconds: float = 5) -> LutronPulse:
+        return LutronPulse(self, device_id, seconds)
+
+    def keypad_switch(self, keypad_id: int, button_id: int, led_id: int) -> LutronKeypadSwitch:
+        return LutronKeypadSwitch(self, keypad_id, button_id, led_id)
+
     def toggle(self,cmd_on,cmd_off):
         return ToggleCommand(self,cmd_on,cmd_off)
 
