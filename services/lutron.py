@@ -180,6 +180,33 @@ class LutronKeypadSwitch(LutronConnector):
             return True
 
 
+class LutronSwitch(LutronConnector):
+    """An on/off output (e.g. a floor-heating outlet). Its value is always what the repeater last
+    reported (asked again on every connect): set() only sends the command, and the change comes back
+    as an ~OUTPUT event, so whatever is bound to it sees the real state, never just a request."""
+    def __init__(self, lutron: 'Lutron', device_id: int):
+        super().__init__(name=f"LutronSwitch<{device_id}>")
+        self.lutron = lutron
+        self.device_id = device_id
+        self.lutron.register_handler(self)
+
+    def set(self, value, act=True) -> bool:
+        if not act:
+            return super().set(value, act=False)
+        on = value in (True, 1, "true", "1", "on")
+        logger.info("Turning output %s %s", self.device_id, "on" if on else "off")
+        self.lutron.send_command(f"#OUTPUT,{self.device_id},1,{100 if on else 0}")
+        return True
+
+    def on_connect(self) -> None:
+        self.lutron.send_command(f"?OUTPUT,{self.device_id},1")
+
+    def process_event(self, line: str) -> None:
+        if m := re.match(rf"~OUTPUT,{self.device_id},1,([\d.]+)", line):
+            super().set(float(m.group(1)) > 0, act=False)
+            return True
+
+
 class Lutron(Service):
     def __init__(self, host: str, port: int, username: str, password: str):
         """Initialize a Lutron connection."""
@@ -300,6 +327,9 @@ class Lutron(Service):
 
     def keypad_switch(self, keypad_id: int, button_id: int, led_id: int) -> LutronKeypadSwitch:
         return LutronKeypadSwitch(self, keypad_id, button_id, led_id)
+
+    def switch(self, device_id: int) -> LutronSwitch:
+        return LutronSwitch(self, device_id)
 
     def toggle(self,cmd_on,cmd_off):
         return ToggleCommand(self,cmd_on,cmd_off)

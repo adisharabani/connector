@@ -63,6 +63,30 @@ class MQTTDevice(Connector):
 
 
 
+class MQTTSwitch(Connector):
+    """On/off over MQTT (e.g. Jarvis's floor heating): commands arrive on <topic>/set (true|false,
+    never retained); the state is published, retained, on <topic>. A command only passes on to what
+    this is bound to; setting this (from the device) publishes the state. So the state on MQTT is
+    always the device's own."""
+    def __init__(self, mqtt: 'MQTT', topic: str):
+        super().__init__(name=f"MQTTSwitch<{topic}>")
+        self.mqtt = mqtt
+        self.topic = topic
+        self.mqtt.topics.add(topic)
+        self.listener = self.mqtt.listener.filter(f"^{re.escape(topic)}/set (true|false)$")
+        self.listener.register(self._on_command)
+
+    def _on_command(self, line: str, match: str):
+        logger.info("%s: asked to turn %s", self.topic, "on" if match == "true" else "off")
+        for listener in self._listeners:
+            listener(match == "true")
+
+    def set(self, value: Any, act=True) -> bool:
+        self._value = bool(value)
+        self.mqtt.send(topic=self.topic, message="true" if value else "false", retain=True)
+        return True
+
+
 class UserPresense:
     def __init__(self, mqtt, name, inside_room, outside_room, outside_reset_time=None, outside_distance=None, retain=True):
         logger.info("Creating UserPresense(name=%s, inside_room=%s, outside_room=%s)", name, inside_room, outside_room)
@@ -238,6 +262,9 @@ class MQTT(Service):
         protocol = self.protocols.get(protocol) if protocol is not None else {"state_suffix": "", "command_suffix": "", "states": [], "commands": []}
         return MQTTDevice(self, topic, protocol, retain=retain, process_same_value_events=process_same_value_events)
         
+    def switch(self, topic: str) -> MQTTSwitch:
+        return MQTTSwitch(self, topic)
+
     def send(self, topic: str, message: str, retain = False):
         logger.debug("Sending MQTT command: topic=%s message=%s", topic, message)
         cmd = f'mosquitto_pub -h {self.host} -u {self.username} -P {self.password} -t "{topic}" -m "{message}" {"-r" if retain else ""}'
