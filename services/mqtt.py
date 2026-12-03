@@ -87,6 +87,25 @@ class MQTTSwitch(Connector):
         return True
 
 
+class MQTTFields(Connector):
+    """A dict published as one retained topic per field (<topic>/<field>), only the fields that
+    changed: e.g. a lock behind the Nuki bridge, in the same topics the newer Nuki locks use."""
+    def __init__(self, mqtt: 'MQTT', topic: str):
+        super().__init__(name=f"MQTTFields<{topic}>")
+        self.mqtt = mqtt
+        self.topic = topic
+        self.sent = {}
+
+    def set(self, value: Any, act=True) -> bool:
+        for k, v in (value or {}).items():
+            text = ("true" if v else "false") if isinstance(v, bool) else str(v)
+            if self.sent.get(k) != text:
+                self.mqtt.send(topic=f"{self.topic}/{k}", message=text, retain=True)
+                self.sent[k] = text
+        self._value = value
+        return True
+
+
 class UserPresense:
     def __init__(self, mqtt, name, inside_room, outside_room, outside_reset_time=None, outside_distance=None, retain=True):
         logger.info("Creating UserPresense(name=%s, inside_room=%s, outside_room=%s)", name, inside_room, outside_room)
@@ -262,6 +281,9 @@ class MQTT(Service):
         protocol = self.protocols.get(protocol) if protocol is not None else {"state_suffix": "", "command_suffix": "", "states": [], "commands": []}
         return MQTTDevice(self, topic, protocol, retain=retain, process_same_value_events=process_same_value_events)
         
+    def fields(self, topic: str) -> MQTTFields:
+        return MQTTFields(self, topic)
+
     def switch(self, topic: str) -> MQTTSwitch:
         return MQTTSwitch(self, topic)
 

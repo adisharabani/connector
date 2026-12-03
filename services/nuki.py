@@ -89,6 +89,41 @@ class NukiBridgedDevice(Connector):
     def sensor(self):
         return self._sensor
 
+    def state(self) -> 'NukiBridgedState':
+        """The lock's whole state, as the bridge reports it (for MQTT, like the newer locks)."""
+        return self.bridge.state_of(self.nuki_id)
+
+    def action(self) -> 'NukiBridgedAction':
+        """Lock actions through the bridge: 1 unlock, 2 lock, 3 unlatch (the Nuki codes)."""
+        return NukiBridgedAction(self.bridge, self.nuki_id)
+
+
+class NukiBridgedState(Connector):
+    """{state, doorsensorState, batteryChargeState, batteryCritical, connected} of a bridged lock, from
+    the bridge's callbacks and its 5-minute list; connected is False while the bridge doesn't answer."""
+    def __init__(self, nuki_id: str):
+        super().__init__(name=f"NukiBridgedState<{nuki_id}>")
+
+    def update(self, data: dict) -> None:
+        cur = dict(self._value or {})
+        cur.update(data)
+        self.set(cur, act=False)
+
+
+class NukiBridgedAction(Connector):
+    def __init__(self, bridge: 'NukiBridge', nuki_id: str):
+        super().__init__(name=f"NukiBridgedAction<{nuki_id}>", process_same_value_events=True)
+        self.bridge = bridge
+        self.nuki_id = nuki_id
+
+    def _set_action(self, value) -> None:
+        action = str(value).strip()
+        if action not in ("1", "2", "3"):
+            logger.warning("%s: ignoring action %r", self.name, value)
+            return
+        threading.Thread(target=self.bridge.lock_action, args=(self.nuki_id, action), daemon=True).start()
+
+
 class NukiBridgedSensor(Connector):
     def __init__(self, device: NukiBridgedDevice, name = None):
         super().__init__(name = f"NukiSensor<{name or device.nuki_id}>")  # Initialize with no value
@@ -163,6 +198,8 @@ class NukiBridge(Connector):
         self.localport = localport
         self.token = token
         self.devices = {}
+        self.states = {}        # nuki id -> NukiBridgedState
+        self.device_types = {}  # nuki id -> deviceType (the bridge wants it with each action)
 
         if listen_for_buttons:
             logger.info("Starting Nuki Bridge listener for %s:8080", self.ip)
@@ -277,6 +314,8 @@ class NukiBridge(Connector):
 
         except Exception as e:
             logger.exception(f"Exception in update_data_loop: {e}")
+            for st in self.states.values():
+                st.update({"connected": False})
         finally:
             # schedule next call after 5 minutes
             threading.Timer(5*60, self.update_data_loop).start()            
@@ -298,8 +337,45 @@ class NukiBridge(Connector):
         self.devices[nuki_id].append(device)
         return device
     
+    def state_of(self, nuki_id) -> NukiBridgedState:
+        nuki_id = str(nuki_id)
+        if nuki_id not in self.states:
+            self.states[nuki_id] = NukiBridgedState(nuki_id)
+            # bindings are made after the bridge's first list: read it again once they're in place
+            threading.Timer(3, self.refresh_once).start()
+        return self.states[nuki_id]
+
+    def refresh_once(self) -> None:
+        try:
+            r = requests.get(f"http://{self.ip}:8080/list", params={"token": self.token}, timeout=10)
+            r.raise_for_status()
+            for d in r.json():
+                self.update_device_data(d)
+        except Exception as e:
+            logger.error("Nuki bridge list failed: %s", str(e).replace(self.token, "<token>"))
+            for st in self.states.values():
+                st.update({"connected": False})
+
+    def lock_action(self, nuki_id: str, action: str) -> None:
+        """Ask the bridge to lock/unlock; the new state comes back through its callback."""
+        params = {"nukiId": nuki_id, "action": action, "nowait": 1, "token": self.token}
+        if nuki_id in self.device_types:
+            params["deviceType"] = self.device_types[nuki_id]
+        try:
+            r = requests.get(f"http://{self.ip}:8080/lockAction", params=params, timeout=30)
+            r.raise_for_status()
+            logger.info("Nuki %s: action %s sent through the bridge: %s", nuki_id, action, r.json())
+        except Exception as e:
+            logger.error("Nuki %s: action %s failed: %s", nuki_id, action, str(e).replace(self.token, "<token>"))
+
     def update_device_data(self, data: dict):
         nuki_id = str(data.get("nukiId"))
+        if data.get("deviceType") is not None:
+            self.device_types[nuki_id] = data["deviceType"]
+        if nuki_id in self.states:
+            last = {**(data.get("lastKnownState") or {}), **{k: v for k, v in data.items() if k != "lastKnownState"}}
+            self.states[nuki_id].update({"connected": True, **{k: last[k] for k in
+                ("state", "doorsensorState", "batteryChargeState", "batteryCritical") if k in last}})
         lock_state = data.get("state", data.get("lastKnownState", {}).get("state"))
         door_sensor_state = data.get("doorsensorState", data.get("lastKnownState", {}).get("doorsensorState"))
         name = data.get("name")
