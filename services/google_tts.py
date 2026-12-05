@@ -26,7 +26,7 @@ from pytimeparse.timeparse import timeparse
 logger = get_logger(__name__)
 
 class GoogleTTSConnector(Connector):
-    """Connector for Google Text-to-Speech that sends audio to a HomePod via raop_play."""
+    """Says a text: hands it to Jarvis's announce service over MQTT (or, without MQTT, plays it here)."""
     
     def __init__(self, tts: 'GoogleTTS', text: str):
         super().__init__(name=f"GoogleTTS<{text}>", process_same_value_events=True)
@@ -52,9 +52,13 @@ class GoogleTTSConnector(Connector):
 class GoogleTTS(Service):
     """Service for Google Cloud Text-to-Speech integration."""
     
-    def __init__(self, homepod_ip: str, volume: 80, play_command: str = './services/libraop/build/raop_play-linux-aarch64', credentials: Optional[Dict[str, Any]] = None, credentials_file: Optional[str] = None, after="00:00", before= "24:00"):
+    def __init__(self, homepod_ip: str = "", volume: int = 80, play_command: str = './services/libraop/build/raop_play-linux-aarch64', credentials: Optional[Dict[str, Any]] = None, credentials_file: Optional[str] = None, after="00:00", before= "24:00", service=None, topic: str = "jarvis/announce"):
         """
         Initialize Google TTS service.
+
+        With `service` (the MQTT service), texts are only published on `topic` and Jarvis says them
+        (jarvis/announce.py: the voice, the speaker, the quiet hours). Without it, it plays them
+        itself as before (Google TTS -> ffmpeg -> raop_play).
         
         Args:
             homepod_ip: IP address of the target HomePod
@@ -66,12 +70,17 @@ class GoogleTTS(Service):
         """
         super().__init__()
 
+        self.mqtt = service
+        self.topic = topic
         self.homepod_ip = homepod_ip
         self.volume = volume
         self.play_command = play_command
         self.after = timeparse(after, granularity="minutes")
         self.before = timeparse(before, granularity="minutes")
         
+        if self.mqtt is not None:
+            self.client = None   # Jarvis speaks
+            return
         # Initialize credentials if provided
         if credentials:
             creds = service_account.Credentials.from_service_account_info(credentials)
@@ -166,6 +175,12 @@ class GoogleTTS(Service):
         return GoogleTTSConnector(self, text)
 
     def speak(self, text: str):
+        if self.mqtt is not None:
+            # an argument list, not mqtt.send's shell line: the text may hold quotes or $
+            logger.info(f"Announcing via Jarvis ({self.topic}): {text}")
+            subprocess.run(["mosquitto_pub", "-h", self.mqtt.host, "-u", self.mqtt.username, "-P", self.mqtt.password,
+                            "-t", self.topic, "-m", text], check=True, capture_output=True, text=True)
+            return
         audio_data = self.synthesize_speech(text)
         
         # Play the processed audio on HomePod using pipes
