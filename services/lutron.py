@@ -51,21 +51,46 @@ class LutronDevice(LutronConnector):
             return True
 
 class LutronSysvar(LutronConnector):
+    """A Lutron integration variable (e.g. 310 = Disable Auto Lock).
+
+    A processor restart (e.g. after a programming transfer) puts every variable back to its default
+    without an event: it drops our connection first. So on reconnecting we ask again, and if we were
+    away for at most RESTORE_GAP seconds and the variable now reads differently, we write our value
+    back instead of taking the reset (nothing bound to it acts). After a longer outage we take the
+    new value as real. lutron-mqtt does the same for the variables it follows; both writing the same
+    value back is harmless. On Connector's own start nothing is asked (binding a first value would act)."""
+    RESTORE_GAP = 15 * 60
+    RESTORE_WINDOW = 60
+
     def __init__(self, lutron: 'Lutron', sysvar_id: int):
         super().__init__(name=f"LutronSysvar<{sysvar_id}>")  # Initialize with no value
         self.lutron = lutron
         self.sysvar_id = sysvar_id
+        self._restore_until = 0.0
         self.lutron.register_handler(self)
     
     def _set_action(self, value: int) -> None:
         """Override _set_action to send Lutron command when value changes"""
         self.lutron.send_command(f"#SYSVAR,{self.sysvar_id},1,{value}")
+
+    def on_connect(self) -> None:
+        if self._value is None:
+            return
+        gap = self.lutron.offline_seconds()
+        self._restore_until = time.monotonic() + self.RESTORE_WINDOW if gap is not None and gap <= self.RESTORE_GAP else 0.0
+        self.lutron.send_command(f"?SYSVAR,{self.sysvar_id},1")
       
     def process_event(self, line: str) -> None:
         """Process SYSVAR events for this sysvar."""
         # SYSVAR event: ~SYSVAR,sysvar_id,1,value
         if m := re.match(rf"~SYSVAR,{self.sysvar_id},1,(\d+)", line):
             value = int(m.group(1))
+            if self._restore_until:
+                restore, self._restore_until = time.monotonic() <= self._restore_until, 0.0
+                if restore and self._value is not None and value != self._value:
+                    logger.warning("%s reads %s after Lutron reconnected (was %s): restoring it", self.name, value, self._value)
+                    self.lutron.send_command(f"#SYSVAR,{self.sysvar_id},1,{self._value}")
+                    return True
             self.set(value, act=False)
             return True
 
@@ -220,7 +245,9 @@ class Lutron(Service):
         
         # Single list of all handlers
         self._handlers: List[LutronConnector] = []
-        
+        self._down_since: Optional[float] = None   # when the connection was lost (monotonic)
+        self._offline: Optional[float] = None      # how long the last outage lasted, while reconnecting
+
 
     def start(self):
         logger.info(f"Starting Lutron listener for {self.username}@{self.host}:{self.port}")
@@ -244,13 +271,24 @@ class Lutron(Service):
             
             # Enable monitoring for sysvars
             self.send_command("#MONITORING,10,1")
+            self._offline = None if self._down_since is None else time.monotonic() - self._down_since
+            self._down_since = None
             for handler in self._handlers:
                 if hasattr(handler, "on_connect"):
                     handler.on_connect()
             return True
         except Exception as e:
             logger.error("Failed to connect: %s", e)
+            self.connection_lost()
             return False
+
+    def connection_lost(self) -> None:
+        if self._down_since is None:
+            self._down_since = time.monotonic()
+
+    def offline_seconds(self) -> Optional[float]:
+        """How long the outage before the current connection lasted (None: none, e.g. at start)."""
+        return self._offline
     
     def _read_prompt(self) -> str:
         """Read and return server prompt."""
@@ -282,6 +320,7 @@ class Lutron(Service):
                 data = self.sock.recv(1024).decode('utf-8')
                 if not data:
                     logger.warning("Connection closed by server. Reconnecting...")
+                    self.connection_lost()
                     time.sleep(5)
                     self.connect()
                     continue
@@ -293,6 +332,7 @@ class Lutron(Service):
                 continue
             except Exception as e:
                 logger.error("Error in listen loop: %s", e)
+                self.connection_lost()
                 time.sleep(5)
                 self.connect()
     
