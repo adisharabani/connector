@@ -9,8 +9,11 @@ from dataclasses import dataclass
 from logger import get_logger
 from shell_listener import ShellListener
 import json
+import os
+import shlex
 import threading
 import time
+from pathlib import Path
 
 logger = get_logger(__name__)
 
@@ -328,13 +331,30 @@ class ESPresense(Service):
         self.update_anybody_sensor()
 
 
+# The login for mosquitto_sub / mosquitto_pub, which read it from $XDG_CONFIG_HOME/<their name>:
+# on their command line (-P) every user on this machine could read it in the process list.
+LOGIN_DIR = Path(__file__).resolve().parent.parent / "data" / "mosquitto"
+
+
+def write_login(username, password, directory=LOGIN_DIR):
+    """Save the login for the mosquitto clients; the environment to run them with."""
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    directory.chmod(0o700)
+    for client in ("mosquitto_sub", "mosquitto_pub"):
+        file = directory / client
+        file.touch(mode=0o600)
+        file.chmod(0o600)
+        file.write_text(f"-u {username}\n-P {password}\n")
+    return {**os.environ, "XDG_CONFIG_HOME": str(directory)}
+
+
 class MQTT(Service):
     def __init__(self, host: str, username: str, password: str, protocols = mqtt_protocols):
         super().__init__()
         logger.info("Creating MQTT service (%s@%s)", username, host)
         self.host = host
         self.username = username
-        self.password = password
+        self.env = write_login(username, password)
         self.protocols = protocols
         self.topics = set()
         # Create the listener for state updates
@@ -343,7 +363,7 @@ class MQTT(Service):
     def start(self):
         # Create the listener for state updates
         if self.topics:
-            self.listener.shell_command = f"mosquitto_sub -h {self.host} -u {self.username} -P {self.password} -t {('/# -t '.join(self.topics)+'/#') if self.topics else '#'} -v"
+            self.listener.shell_command = f"XDG_CONFIG_HOME={shlex.quote(self.env['XDG_CONFIG_HOME'])} mosquitto_sub -h {self.host} -t {('/# -t '.join(self.topics)+'/#') if self.topics else '#'} -v"
             #logger.info(self.listener.shell_command)
             logger.info(f"Starting MQTT listener for {self.username}@{self.host} with topics: {', '.join(self.topics) if self.topics else '#'}")
             self.listener.start()
@@ -363,8 +383,8 @@ class MQTT(Service):
 
     def send(self, topic: str, message: str, retain = False):
         logger.debug("Sending MQTT command: topic=%s message=%s", topic, message)
-        cmd = f'mosquitto_pub -h {self.host} -u {self.username} -P {self.password} -t "{topic}" -m "{message}" {"-r" if retain else ""}'
-        subprocess.run(cmd, shell=True, check=True, capture_output=True, text=True)
+        cmd = ["mosquitto_pub", "-h", self.host, "-t", topic, "-m", str(message)] + (["-r"] if retain else [])
+        subprocess.run(cmd, env=self.env, check=True, capture_output=True, text=True)
     
     def stop(self):
         logger.info("Stopping MQTT Listener")

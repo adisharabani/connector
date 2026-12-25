@@ -176,10 +176,8 @@ class GoogleTTS(Service):
 
     def speak(self, text: str):
         if self.mqtt is not None:
-            # an argument list, not mqtt.send's shell line: the text may hold quotes or $
             logger.info(f"Announcing via Jarvis ({self.topic}): {text}")
-            subprocess.run(["mosquitto_pub", "-h", self.mqtt.host, "-u", self.mqtt.username, "-P", self.mqtt.password,
-                            "-t", self.topic, "-m", text], check=True, capture_output=True, text=True)
+            self.mqtt.send(self.topic, text)
             return
         audio_data = self.synthesize_speech(text)
         
