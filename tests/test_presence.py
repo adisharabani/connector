@@ -88,5 +88,31 @@ class GoingOut(unittest.TestCase):
         self.assertEqual(person.inside.get(), 1)
 
 
+class Family(unittest.TestCase):
+    def service(self, **settings):
+        with mock.patch.object(presence.threading, "Timer"):
+            sensors = presence.ESPresense(FakeMQTT(), "entrance", "doorman", outside_reset_time=None, **settings)
+        sensors.anybody_updates_enabled = True
+        return sensors
+
+    def test_friends_do_not_count_as_family(self):
+        sensors = self.service(family=["Adi", "orit"])
+        gate = []
+        sensors.family.outside.on_set(gate.append)
+        sensors.device("friend:vicky").outside.set(1)
+        sensors.device("friend:adi").outside.set(1)
+        self.assertEqual(sensors.anybody.outside.get(), 1)
+        self.assertNotIn(1, gate)
+        sensors.device("adi:watch").outside.set(1)
+        self.assertEqual(gate[-1], 1)
+        sensors.device("adi:watch").outside.set(0)
+        self.assertEqual(gate[-1], 0)
+
+    def test_no_family_listed_is_nobody(self):
+        sensors = self.service()
+        sensors.device("adi").outside.set(1)
+        self.assertEqual(sensors.family.outside.get(), 0)
+
+
 if __name__ == "__main__":
     unittest.main()
