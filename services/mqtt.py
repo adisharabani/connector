@@ -10,6 +10,7 @@ from logger import get_logger
 from shell_listener import ShellListener
 import json
 import threading
+import time
 
 logger = get_logger(__name__)
 
@@ -107,7 +108,14 @@ class MQTTFields(Connector):
 
 
 class UserPresense:
-    def __init__(self, mqtt, name, inside_room, outside_room, outside_reset_time=None, outside_distance=None, retain=True):
+    """One person's presence, from two ESPresense sensors: inside (the entrance) and outside (the gate).
+
+    Someone at home is going out when the outside sensor reads them closer than outside_distance,
+    and, when exit_entrance_distance is set, only if the inside sensor read that same device closer
+    than that within the last exit_entrance_window seconds: on the way out one passes the entrance.
+    (A phone in a room near the gate can read close to it without anyone leaving.)"""
+    def __init__(self, mqtt, name, inside_room, outside_room, outside_reset_time=None, outside_distance=None,
+                 exit_entrance_distance=None, exit_entrance_window=180, retain=True):
         logger.info("Creating UserPresense(name=%s, inside_room=%s, outside_room=%s)", name, inside_room, outside_room)
         self.mqtt = mqtt
         self.name = name
@@ -115,6 +123,9 @@ class UserPresense:
         self.outside_room = outside_room
         self.outside_reset_time = outside_reset_time
         self.outside_distance = outside_distance
+        self.exit_entrance_distance = exit_entrance_distance
+        self.exit_entrance_window = exit_entrance_window
+        self.near_entrance_at = {}  # device name -> when the inside sensor last read it that close
 
         bool_protocol = {"state_suffix": "", "command_suffix": "", "states": ["false","true"], "commands": ["false", "true"]}
         self.inside = MQTTDevice(mqtt=mqtt, topic=f"presense/{name}/inside", protocol=bool_protocol, retain=retain)
@@ -132,27 +143,45 @@ class UserPresense:
         logger.debug("parse_esp32_message %s %s", room, message)
         message = json.loads(message)
         device_name = message.get("name").lower()
-        # if there is a different user device outside than disregard the inside room message
         if room == self.inside_room:
-            # make sure the device reported inside is the same actual device that last went outside
-            if device_name == self.outside.device_name:
-                # set outside to 0 but only a few seconds later
-                if self.inside.get() == 0:
-                    self.reset_outside_timer() #self.outside.set(0) # we need to check if this is right or not
-                self.inside.set(1)
+            self._heard_inside(device_name, message["distance"])
         elif room == self.outside_room:
-            # If not home, than we are definitely outside
-            if not self.inside.get(): 
-                self.outside.set(1)
-                self.outside.device_name = device_name
-                
-            # If we are home, then we are outside only if we are close to the outside sensor
-            elif self.outside_distance is None or message["distance"] < self.outside_distance:
-                self.inside.set(0)
-                self.outside.set(1)   
-                self.outside.device_name = device_name
+            self._heard_outside(device_name, message["distance"])
 
-            self.reset_outside_timer()
+    def _heard_inside(self, device_name, distance):
+        if self.exit_entrance_distance is not None and distance < self.exit_entrance_distance:
+            self.near_entrance_at[device_name] = time.monotonic()
+        # make sure the device reported inside is the same actual device that last went outside
+        if device_name == self.outside.device_name:
+            # set outside to 0 but only a few seconds later
+            if self.inside.get() == 0:
+                self.reset_outside_timer()
+            self.inside.set(1)
+
+    def _heard_outside(self, device_name, distance):
+        # If not home, then we are definitely outside
+        if not self.inside.get():
+            self._set_outside(device_name)
+        # If we are home, then we are outside only if we are close to the outside sensor...
+        elif self.outside_distance is None or distance < self.outside_distance:
+            # ...having just passed the entrance
+            if self._came_from_entrance(device_name):
+                self.inside.set(0)
+                self._set_outside(device_name)
+            else:
+                logger.info("%s: %.2f m from %s but not seen near %s lately: not going out",
+                            self.name, distance, self.outside_room, self.inside_room)
+        self.reset_outside_timer()
+
+    def _set_outside(self, device_name):
+        self.outside.set(1)
+        self.outside.device_name = device_name
+
+    def _came_from_entrance(self, device_name):
+        if self.exit_entrance_distance is None:
+            return True
+        seen = self.near_entrance_at.get(device_name)
+        return seen is not None and time.monotonic() - seen <= self.exit_entrance_window
 
     def reset_outside_timer(self):
         if self.timer:
@@ -165,7 +194,8 @@ class UserPresense:
 
 
 class ESPresense(Service):
-    def __init__(self, service: 'MQTT', inside_room, outside_room, outside_reset_time=3, outside_distance=3):
+    def __init__(self, service: 'MQTT', inside_room, outside_room, outside_reset_time=3, outside_distance=3,
+                 exit_entrance_distance=None, exit_entrance_window=180):
         logger.info(f"Creating ESPresense (Inside room: {inside_room}, Outside room: {outside_room})")
         
         self.mqtt = service
@@ -173,6 +203,8 @@ class ESPresense(Service):
         self.outside_room = outside_room
         self.outside_reset_time = outside_reset_time
         self.outside_distance = outside_distance
+        self.exit_entrance_distance = exit_entrance_distance
+        self.exit_entrance_window = exit_entrance_window
 
         self.sensors = {}
 
@@ -208,7 +240,8 @@ class ESPresense(Service):
         
     def _get_sensor(self,name):
         if name not in self.sensors:
-            self.sensors[name]  = UserPresense(self.mqtt, name, self.inside_room, self.outside_room, self.outside_reset_time, self.outside_distance)
+            self.sensors[name]  = UserPresense(self.mqtt, name, self.inside_room, self.outside_room, self.outside_reset_time, self.outside_distance,
+                                               self.exit_entrance_distance, self.exit_entrance_window)
             self.sensors[name].inside.on_set(self.update_anybody_sensor)
             self.sensors[name].outside.on_set(self.update_anybody_sensor)
 
