@@ -193,16 +193,28 @@ class UserPresense:
 
 
 
-class FamilyPresense:
-    """Is any family member inside / outside: like "anybody", but never friends. Only in Connector (not on MQTT)."""
-    def __init__(self):
-        self.inside = Connector(name="Family<inside>")
-        self.outside = Connector(name="Family<outside>")
+class GroupPresense:
+    """Is anyone of a group (config: espresense groups) inside / outside: like "anybody", but only those listed.
+    Only in Connector (not on MQTT)."""
+    def __init__(self, name, ids):
+        self.ids = {str(i).lower() for i in ids}
+        self.inside = Connector(name=f"Group {name}<inside>")
+        self.outside = Connector(name=f"Group {name}<outside>")
+
+    def has(self, sensor_id):
+        """Listed as it is (adi, friend:myca), or another device of someone listed (adi:watch). "friend:adi" isn't adi."""
+        sensor_id = sensor_id.lower()
+        return any(sensor_id == i or sensor_id.startswith(i + ":") for i in self.ids)
+
+    def update(self, sensors):
+        mine = [sensor for key, sensor in sensors.items() if self.has(key)]
+        self.outside.set(1 if any(sensor.outside.get() for sensor in mine) else 0)
+        self.inside.set(1 if any(sensor.inside.get() for sensor in mine) else 0)
 
 
 class ESPresense(Service):
     def __init__(self, service: 'MQTT', inside_room, outside_room, outside_reset_time=3, outside_distance=3,
-                 exit_entrance_distance=None, exit_entrance_window=180, family=()):
+                 exit_entrance_distance=None, exit_entrance_window=180, groups=None):
         logger.info(f"Creating ESPresense (Inside room: {inside_room}, Outside room: {outside_room})")
         
         self.mqtt = service
@@ -214,8 +226,7 @@ class ESPresense(Service):
         self.exit_entrance_window = exit_entrance_window
 
         self.sensors = {}
-        self.family_names = {str(name).lower() for name in family}   # who "family" is; nobody else counts
-        self.family = FamilyPresense()
+        self.groups = {name: GroupPresense(name, ids) for name, ids in (groups or {}).items()}
 
         self.anybody = None
 
@@ -256,9 +267,8 @@ class ESPresense(Service):
 
         return self.sensors[name]
         
-    def is_family(self, name):
-        """A family member's id, or another device of theirs (adi, adi:watch); a friend's is friend:<name>."""
-        return name.lower().split(":")[0] in self.family_names
+    def group(self, name):
+        return self.groups[name]
 
     def update_anybody_sensor(self, value=None):
         if not self.anybody_updates_enabled:
@@ -267,9 +277,8 @@ class ESPresense(Service):
         self.anybody.outside.set(1 if any(sensor.outside.get() for sensor in self.sensors.values()) else 0)
         self.anybody.inside.set(1 if any(sensor.inside.get() for sensor in self.sensors.values()) else 0)
 
-        family = [sensor for key, sensor in self.sensors.items() if self.is_family(key)]
-        self.family.outside.set(1 if any(sensor.outside.get() for sensor in family) else 0)
-        self.family.inside.set(1 if any(sensor.inside.get() for sensor in family) else 0)
+        for group in self.groups.values():
+            group.update(self.sensors)
 
         inside_keys = [key for key, sensor in self.sensors.items() if sensor.inside.get()]
         outside_keys = [key for key, sensor in self.sensors.items() if sensor.outside.get()]
