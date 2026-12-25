@@ -195,11 +195,15 @@ class UserPresense:
 
 class GroupPresense:
     """Is anyone of a group (config: espresense groups) inside / outside: like "anybody", but only those listed.
-    Only in Connector (not on MQTT)."""
-    def __init__(self, name, ids):
+    Only in Connector, unless given the MQTT service: then also on presense/<name>/inside|outside, retained."""
+    def __init__(self, name, ids, mqtt=None):
         self.ids = {str(i).lower() for i in ids}
-        self.inside = Connector(name=f"Group {name}<inside>")
-        self.outside = Connector(name=f"Group {name}<outside>")
+        if mqtt:
+            published = UserPresense(mqtt, name, None, None)
+            self.inside, self.outside = published.inside, published.outside
+        else:
+            self.inside = Connector(name=f"Group {name}<inside>")
+            self.outside = Connector(name=f"Group {name}<outside>")
 
     def has(self, sensor_id):
         """Listed as it is (adi, friend:myca), or another device of someone listed (adi:watch). "friend:adi" isn't adi."""
@@ -214,7 +218,8 @@ class GroupPresense:
 
 class ESPresense(Service):
     def __init__(self, service: 'MQTT', inside_room, outside_room, outside_reset_time=3, outside_distance=3,
-                 exit_entrance_distance=None, exit_entrance_window=180, groups=None):
+                 exit_entrance_distance=None, exit_entrance_window=180, groups=None,
+                 publish_groups=(), also_home=None):
         logger.info(f"Creating ESPresense (Inside room: {inside_room}, Outside room: {outside_room})")
         
         self.mqtt = service
@@ -226,7 +231,13 @@ class ESPresense(Service):
         self.exit_entrance_window = exit_entrance_window
 
         self.sensors = {}
-        self.groups = {name: GroupPresense(name, ids) for name, ids in (groups or {}).items()}
+        self.groups = {name: GroupPresense(name, ids, service if name in publish_groups else None)
+                       for name, ids in (groups or {}).items()}
+        # a topic (true|false) saying someone the sensors can't see is home (Jarvis: guests on the Wi-Fi): counts for anybody
+        self.others_home = False
+        if also_home:
+            self.mqtt.topics.add(also_home)
+            self.mqtt.listener.filter(f"^{re.escape(also_home)} (true|false)$").register(self._on_others_home)
 
         self.anybody = None
 
@@ -267,6 +278,10 @@ class ESPresense(Service):
 
         return self.sensors[name]
         
+    def _on_others_home(self, line, match):
+        self.others_home = match == "true"
+        self.update_anybody_sensor()
+
     def group(self, name):
         return self.groups[name]
 
@@ -275,7 +290,7 @@ class ESPresense(Service):
             return
             
         self.anybody.outside.set(1 if any(sensor.outside.get() for sensor in self.sensors.values()) else 0)
-        self.anybody.inside.set(1 if any(sensor.inside.get() for sensor in self.sensors.values()) else 0)
+        self.anybody.inside.set(1 if self.others_home or any(sensor.inside.get() for sensor in self.sensors.values()) else 0)
 
         for group in self.groups.values():
             group.update(self.sensors)
@@ -297,8 +312,8 @@ class ESPresense(Service):
     def _on_presense_init(self, line: str, match: dict):
         """Handle presense state updates received from MQTT"""
         try:
-            if match["name"] == "anybody":
-                # anybody is a special case, we don't want to initialize it from MQTT
+            if match["name"] == "anybody" or match["name"] in self.groups:
+                # worked out from the people's own sensors, not a person: we don't want to initialize it from MQTT
                 return
             sensor = self._get_sensor(match["name"])
             logger.info("Initializing sensor %s: %s", match["name"], repr(sensor))

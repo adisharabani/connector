@@ -107,6 +107,24 @@ class Groups(unittest.TestCase):
             self.assertEqual(gate[-1], 0)
         self.assertEqual(sensors.group("nobody").outside.get(), 0)
 
+    def test_guests_on_the_wifi_count_for_anybody_only(self):
+        with mock.patch.object(presence.threading, "Timer"):
+            sensors = presence.ESPresense(FakeMQTT(), "entrance", "doorman", outside_reset_time=None, also_home="jarvis/x",
+                                          groups={"family": ["adi"]}, publish_groups=["family"])
+        sensors.anybody_updates_enabled = True
+        family = sensors.group("family").inside
+        self.assertEqual(family.topic, "presense/family/inside")
+        sensors._on_others_home("", "true")
+        self.assertEqual((sensors.anybody.inside.get(), family.get()), (1, 0))
+        # what it publishes about the group comes back: not a person called "family"
+        sensors._on_presense_init("", {"name": "family", "location": "inside", "state": "true"})
+        self.assertNotIn("family", sensors.sensors)
+        sensors.device("adi").inside.set(1)
+        sensors._on_others_home("", "false")
+        self.assertEqual((sensors.anybody.inside.get(), family.get()), (1, 1))
+        sensors.device("adi").inside.set(0)
+        self.assertEqual((sensors.anybody.inside.get(), family.get()), (0, 0))
+
 
 if __name__ == "__main__":
     unittest.main()
