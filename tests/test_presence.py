@@ -22,9 +22,10 @@ class FakeMQTT:
     def __init__(self):
         self.topics = set()
         self.listener = FakeListener()
+        self.sent = []
 
-    def send(self, **kwargs):
-        pass
+    def send(self, topic, message, retain=False):
+        self.sent.append((topic, message, retain))
 
 
 class GoingOut(unittest.TestCase):
@@ -88,6 +89,96 @@ class GoingOut(unittest.TestCase):
         self.assertEqual(person.inside.get(), 1)
 
 
+class FakeTimer:
+    """threading.Timer that fires when the test says so."""
+    waiting = []
+
+    def __init__(self, seconds, action):
+        self.seconds, self.action = seconds, action
+
+    def start(self):
+        self.waiting.append(self)
+
+    def cancel(self):
+        if self in self.waiting:
+            self.waiting.remove(self)
+
+
+class CloseBy(GoingOut):
+    """GoingOut's tests hold with closeby on, too: it changes nothing about inside / outside."""
+    def setUp(self):
+        super().setUp()
+        FakeTimer.waiting = []
+        patcher = mock.patch.object(presence.threading, "Timer", FakeTimer)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def person(self, **settings):
+        self.mqtt = FakeMQTT()
+        return presence.UserPresense(self.mqtt, "roni", "entrance", "doorman", outside_distance=2.5,
+                                     closeby_distance=3, closeby_hold=10, **settings)
+
+    def published(self, where):
+        return [m for t, m, retain in self.mqtt.sent if t == f"presense/roni/{where}/closeby" and retain]
+
+    def fire(self, after):
+        self.now += after
+        timer = FakeTimer.waiting.pop(0)
+        timer.action()
+
+    def test_starts_false_over_what_was_retained(self):
+        self.person()
+        self.assertEqual((self.published("inside"), self.published("outside")), (["false"], ["false"]))
+
+    def test_near_the_gate_while_home_is_not_closeby(self):
+        person = self.at_home(exit_entrance_distance=3, exit_entrance_window=300)
+        self.hear(person, "doorman", 2.2)
+        self.assertEqual(self.published("outside"), ["false"])
+
+    def test_coming_home(self):
+        person = self.person(exit_entrance_distance=3, exit_entrance_window=300)
+        self.hear(person, "doorman", 6.0)
+        self.assertEqual(self.published("outside"), ["false"])
+        self.hear(person, "doorman", 2.9)
+        self.assertEqual(self.published("outside"), ["false", "true"])
+        self.hear(person, "entrance", 7.0)
+        self.assertEqual(self.published("inside"), ["false"])
+        self.hear(person, "entrance", 2.0)
+        self.assertEqual(self.published("inside"), ["false", "true"])
+        person.outside.set(0)
+        self.assertEqual(self.published("outside"), ["false", "true", "false"])
+
+    def test_going_out_moves_it_from_inside_to_outside(self):
+        person = self.at_home(exit_entrance_distance=3, exit_entrance_window=300)
+        self.hear(person, "entrance", 2.8)
+        self.hear(person, "doorman", 2.4)
+        self.assertEqual(self.published("inside"), ["false", "true", "false"])
+        self.assertEqual(self.published("outside"), ["false", "true"])
+
+    def test_off_only_after_no_close_reading_for_the_hold(self):
+        person = self.at_home()
+        self.hear(person, "entrance", 1.0)
+        self.hear(person, "entrance", 5.0, after=4)
+        self.hear(person, "entrance", 1.0, after=4)
+        self.fire(after=2)                       # 10 s after the first, 2 s after the last
+        self.assertEqual(self.published("inside")[-1], "true")
+        self.fire(after=8)
+        self.assertEqual(self.published("inside"), ["false", "true", "false"])
+        self.assertEqual(person.inside.get(), 1)
+
+    def test_a_failed_publish_does_not_disturb_the_gate(self):
+        person = self.person(exit_entrance_distance=3, exit_entrance_window=300)
+        send = self.mqtt.send
+
+        def broken(topic, message, retain=False):
+            if topic.endswith("/closeby"):
+                raise OSError("no broker")
+            send(topic=topic, message=message, retain=retain)
+        self.mqtt.send = broken
+        self.hear(person, "doorman", 2.0)
+        self.assertEqual(person.outside.get(), 1)
+
+
 class Groups(unittest.TestCase):
     def test_only_those_listed_count(self):
         with mock.patch.object(presence.threading, "Timer"):
@@ -106,6 +197,15 @@ class Groups(unittest.TestCase):
             sensors.device(listed).outside.set(0)
             self.assertEqual(gate[-1], 0)
         self.assertEqual(sensors.group("nobody").outside.get(), 0)
+
+    def test_people_get_closeby_groups_and_anybody_do_not(self):
+        broker = FakeMQTT()
+        with mock.patch.object(presence.threading, "Timer"):
+            sensors = presence.ESPresense(broker, "entrance", "doorman", outside_reset_time=None, closeby_distance=3,
+                                          groups={"family": ["adi"]}, publish_groups=["family"])
+        sensors.device("adi")
+        self.assertEqual(sorted(t for t, _, _ in broker.sent if t.endswith("/closeby")),
+                         ["presense/adi/inside/closeby", "presense/adi/outside/closeby"])
 
     def test_guests_on_the_wifi_count_for_anybody_only(self):
         with mock.patch.object(presence.threading, "Timer"):

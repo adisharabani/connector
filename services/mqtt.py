@@ -110,6 +110,60 @@ class MQTTFields(Connector):
         return True
 
 
+class Closeby:
+    """presense/<name>/inside|outside/closeby: is the person close to that sensor? A closer look at the state it
+    belongs to, so only ever true while that state (a Connector) is on: a phone in a room near the gate is not
+    "outside/closeby" while its owner is home. True at the first reading nearer than `distance`, false once there
+    was none for `hold` seconds (single readings jump about) or the state turned off. Only published: nothing here
+    changes inside / outside, and a failed publish never disturbs them."""
+    def __init__(self, mqtt, topic, state, distance, hold):
+        self.mqtt, self.topic, self.state = mqtt, topic, state
+        self.distance, self.hold = distance, hold
+        self.near = None
+        self.near_at = 0.0
+        self.timer = None
+        self.lock = threading.RLock()     # readings and the timer come on different threads
+        self._publish(False)              # what a previous run left retained may be long over
+        state.on_set(lambda value: value or self._publish(False))
+
+    def heard(self, distance):
+        if distance >= self.distance:
+            return
+        with self.lock:
+            if not self.state.get():
+                return
+            self.near_at = time.monotonic()
+            self._publish(True)
+            if self.timer is None:
+                self._wait(self.hold)
+
+    def _wait(self, seconds):
+        self.timer = threading.Timer(seconds, self._check)
+        self.timer.daemon = True
+        self.timer.start()
+
+    def _check(self):
+        with self.lock:
+            self.timer = None
+            if not self.near:
+                return
+            left = self.near_at + self.hold - time.monotonic()
+            if left > 0:
+                self._wait(left)
+            else:
+                self._publish(False)
+
+    def _publish(self, near):
+        with self.lock:
+            if near == self.near:
+                return
+            self.near = near
+            try:
+                self.mqtt.send(topic=self.topic, message="true" if near else "false", retain=True)
+            except Exception as e:
+                logger.warning("Couldn't publish %s: %s", self.topic, e)
+
+
 class UserPresense:
     """One person's presence, from two ESPresense sensors: inside (the entrance) and outside (the gate).
 
@@ -118,7 +172,8 @@ class UserPresense:
     than that within the last exit_entrance_window seconds: on the way out one passes the entrance.
     (A phone in a room near the gate can read close to it without anyone leaving.)"""
     def __init__(self, mqtt, name, inside_room, outside_room, outside_reset_time=None, outside_distance=None,
-                 exit_entrance_distance=None, exit_entrance_window=180, retain=True):
+                 exit_entrance_distance=None, exit_entrance_window=180, retain=True,
+                 closeby_distance=None, closeby_hold=10):
         logger.info("Creating UserPresense(name=%s, inside_room=%s, outside_room=%s)", name, inside_room, outside_room)
         self.mqtt = mqtt
         self.name = name
@@ -139,6 +194,11 @@ class UserPresense:
 
         self.timer = None
 
+        self.closeby = {}   # room -> Closeby
+        if closeby_distance is not None:
+            self.closeby = {room: Closeby(mqtt, f"{state.topic}/closeby", state, closeby_distance, closeby_hold)
+                            for room, state in ((inside_room, self.inside), (outside_room, self.outside)) if room}
+
     def __repr__(self):
         return f"UserPresense(name={self.name}, inside={self.inside.get()}, outside={self.outside.get()})"
 
@@ -150,6 +210,8 @@ class UserPresense:
             self._heard_inside(device_name, message["distance"])
         elif room == self.outside_room:
             self._heard_outside(device_name, message["distance"])
+        if room in self.closeby:   # after inside / outside have settled
+            self.closeby[room].heard(message["distance"])
 
     def _heard_inside(self, device_name, distance):
         if self.exit_entrance_distance is not None and distance < self.exit_entrance_distance:
@@ -222,7 +284,7 @@ class GroupPresense:
 class ESPresense(Service):
     def __init__(self, service: 'MQTT', inside_room, outside_room, outside_reset_time=3, outside_distance=3,
                  exit_entrance_distance=None, exit_entrance_window=180, groups=None,
-                 publish_groups=(), also_home=None):
+                 publish_groups=(), also_home=None, closeby_distance=None, closeby_hold=10):
         logger.info(f"Creating ESPresense (Inside room: {inside_room}, Outside room: {outside_room})")
         
         self.mqtt = service
@@ -232,6 +294,8 @@ class ESPresense(Service):
         self.outside_distance = outside_distance
         self.exit_entrance_distance = exit_entrance_distance
         self.exit_entrance_window = exit_entrance_window
+        self.closeby_distance = closeby_distance
+        self.closeby_hold = closeby_hold
 
         self.sensors = {}
         self.groups = {name: GroupPresense(name, ids, service if name in publish_groups else None)
@@ -275,7 +339,8 @@ class ESPresense(Service):
     def _get_sensor(self,name):
         if name not in self.sensors:
             self.sensors[name]  = UserPresense(self.mqtt, name, self.inside_room, self.outside_room, self.outside_reset_time, self.outside_distance,
-                                               self.exit_entrance_distance, self.exit_entrance_window)
+                                               self.exit_entrance_distance, self.exit_entrance_window,
+                                               closeby_distance=self.closeby_distance, closeby_hold=self.closeby_hold)
             self.sensors[name].inside.on_set(self.update_anybody_sensor)
             self.sensors[name].outside.on_set(self.update_anybody_sensor)
 
