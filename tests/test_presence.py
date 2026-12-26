@@ -255,6 +255,61 @@ class CloseBy(GoingOut):
         self.assertEqual(person.outside.get(), 1)
 
 
+class OutsideEnds(CloseBy):
+    """Outside is over outside_reset_time after the last reading that counts – at home, one that's going out."""
+    def person(self, **settings):
+        return super().person(outside_reset_time=10, **settings)
+
+    def tick(self, seconds):
+        """Time passes; the timers that are due fire."""
+        for _ in range(seconds):
+            self.now += 1
+            for timer in [t for t in FakeTimer.waiting if self.now >= t.at]:
+                timer.cancel()
+                timer.action()
+
+    def setUp(self):
+        super().setUp()
+        test = self
+        start = FakeTimer.start
+
+        def timed(timer):
+            timer.at = test.now + timer.seconds
+            start(timer)
+        patcher = mock.patch.object(FakeTimer, "start", timed)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def coming_home(self):
+        person = self.person(exit_entrance_distance=3, exit_entrance_window=300)
+        self.hear(person, "doorman", 6.0)
+        self.hear(person, "entrance", 7.0)
+        self.assertEqual((person.inside.get(), person.outside.get()), (1, 1))
+        return person
+
+    def test_the_gate_sensor_still_hearing_them_indoors_does_not_keep_it_on(self):
+        # Roni, 26 Dec 16:02: home, and the doorman went on hearing her from her room for 84 s
+        person = self.coming_home()
+        for distance in (5.8, 3.6, 5.1):
+            self.tick(2)
+            self.hear(person, "doorman", distance)
+        self.hear(person, "doorman", 2.3, after=0)       # close, but she never passed the entrance
+        self.tick(4)
+        self.assertEqual((person.inside.get(), person.outside.get()), (1, 0))
+
+    def test_straight_back_out_keeps_it_on(self):
+        person = self.coming_home()
+        self.hear(person, "entrance", 1.5)
+        self.hear(person, "doorman", 2.0, after=5)
+        self.assertEqual((person.inside.get(), person.outside.get()), (0, 1))
+        for _ in range(4):
+            self.tick(6)
+            self.hear(person, "doorman", 7.0)
+        self.assertEqual(person.outside.get(), 1)
+        self.tick(11)
+        self.assertEqual(person.outside.get(), 0)
+
+
 class Groups(unittest.TestCase):
     def test_only_those_listed_count(self):
         with mock.patch.object(presence.threading, "Timer"):

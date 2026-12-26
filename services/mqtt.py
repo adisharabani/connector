@@ -227,19 +227,22 @@ class UserPresense:
             self.inside.set(1)
 
     def _heard_outside(self, device_name, distance):
+        # Only a reading that puts us outside counts: it keeps outside on for another outside_reset_time. The rest
+        # (home, and the sensor still hears us indoors) must not: outside, and the gate with it, would stay on.
         # If not home, then we are definitely outside
         if not self.inside.get():
             self._set_outside(device_name)
+            self.reset_outside_timer()
         # If we are home, then we are outside only if we are close to the outside sensor...
         elif self.outside_distance is None or distance < self.outside_distance:
             # ...having just passed the entrance, or another door out just opened
             if self._came_from_entrance(device_name) or self._exit_door_opened():
                 self.inside.set(0)
                 self._set_outside(device_name)
+                self.reset_outside_timer()
             else:
                 logger.info("%s: %.2f m from %s but not seen near %s lately: not going out",
                             self.name, distance, self.outside_room, self.inside_room)
-        self.reset_outside_timer()
 
     def _set_outside(self, device_name):
         self.outside.set(1)
