@@ -8,6 +8,7 @@ from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from services import mqtt as presence
+from shell_listener import FilterAnalyzer
 
 
 class FakeListener:
@@ -87,6 +88,81 @@ class GoingOut(unittest.TestCase):
         self.assertEqual(person.outside.get(), 1)
         self.hear(person, "entrance", 7.7)
         self.assertEqual(person.inside.get(), 1)
+
+
+class GuestDoor(unittest.TestCase):
+    """Leaving straight from the guest room: never near the entrance sensor."""
+    DOOR = "nuki/774589685/doorsensorState"
+
+    def setUp(self):
+        self.now = 1000.0
+        for patcher in (mock.patch.object(presence.time, "monotonic", lambda: self.now),
+                        mock.patch.object(presence.threading, "Timer")):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        broker = FakeMQTT()
+        broker.listener = self.listener = RecordingListener()
+        self.sensors = presence.ESPresense(broker, "entrance", "doorman", outside_reset_time=None, outside_distance=2.5,
+                                           exit_entrance_distance=3, exit_entrance_window=300,
+                                           exit_doors=[{"topic": self.DOOR, "open": 3}])
+        self.assertIn(self.DOOR, broker.topics)
+        self.hear("entrance", 8.0)
+
+    def hear(self, room, distance, after=1):
+        self.now += after
+        self.sensors.device("adi").parse_esp32_message(room, json.dumps({"name": "Adi", "distance": distance}))
+
+    def door(self, state, after=1):
+        self.now += after
+        self.listener.line(f"{self.DOOR} {state}")
+
+    def home(self):
+        return self.sensors.device("adi").inside.get() == 1
+
+    def test_out_by_the_guest_door(self):
+        self.door(2)
+        self.door(3)
+        self.assertTrue(self.home())            # the door alone is nothing: airing the room
+        self.hear("doorman", 5.0, after=20)
+        self.assertTrue(self.home())
+        self.hear("doorman", 2.3)
+        self.assertFalse(self.home())
+        self.assertEqual(self.sensors.device("adi").outside.get(), 1)
+
+    def test_not_without_the_door_or_long_after(self):
+        self.door(2)
+        self.hear("doorman", 2.3)
+        self.assertTrue(self.home())
+        self.door(3)
+        self.hear("doorman", 2.3, after=301)
+        self.assertTrue(self.home())
+
+    def test_how_it_stands_at_the_start_or_repeated_is_not_opening(self):
+        self.door(3)                            # retained: it stood open
+        self.hear("doorman", 2.3)
+        self.assertTrue(self.home())
+        self.door(2)
+        self.door(3)
+        self.door(3, after=299)                 # said again: still the same opening
+        self.hear("doorman", 2.3, after=10)
+        self.assertTrue(self.home())
+
+
+class RecordingListener:
+    """The real filters, on lines the test sends."""
+    def __init__(self):
+        self.filters = []
+
+    def filter(self, pattern, log=True):
+        real = FilterAnalyzer(self, pattern, log)
+        return real
+
+    def register(self, callback):
+        self.filters.append(callback)
+
+    def line(self, text):
+        for callback in list(self.filters):
+            callback(text, text)
 
 
 class FakeTimer:

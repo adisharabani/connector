@@ -170,10 +170,12 @@ class UserPresense:
     Someone at home is going out when the outside sensor reads them closer than outside_distance,
     and, when exit_entrance_distance is set, only if the inside sensor read that same device closer
     than that within the last exit_entrance_window seconds: on the way out one passes the entrance.
-    (A phone in a room near the gate can read close to it without anyone leaving.)"""
+    (A phone in a room near the gate can read close to it without anyone leaving.)
+    Another way out that doesn't pass the inside sensor counts the same: exit_door_at() says when such a
+    door (the guest room's) last opened, None if it hasn't."""
     def __init__(self, mqtt, name, inside_room, outside_room, outside_reset_time=None, outside_distance=None,
                  exit_entrance_distance=None, exit_entrance_window=180, retain=True,
-                 closeby_distance=None, closeby_hold=10):
+                 closeby_distance=None, closeby_hold=10, exit_door_at=None):
         logger.info("Creating UserPresense(name=%s, inside_room=%s, outside_room=%s)", name, inside_room, outside_room)
         self.mqtt = mqtt
         self.name = name
@@ -183,6 +185,7 @@ class UserPresense:
         self.outside_distance = outside_distance
         self.exit_entrance_distance = exit_entrance_distance
         self.exit_entrance_window = exit_entrance_window
+        self.exit_door_at = exit_door_at or (lambda: None)
         self.near_entrance_at = {}  # device name -> when the inside sensor last read it that close
 
         bool_protocol = {"state_suffix": "", "command_suffix": "", "states": ["false","true"], "commands": ["false", "true"]}
@@ -229,8 +232,8 @@ class UserPresense:
             self._set_outside(device_name)
         # If we are home, then we are outside only if we are close to the outside sensor...
         elif self.outside_distance is None or distance < self.outside_distance:
-            # ...having just passed the entrance
-            if self._came_from_entrance(device_name):
+            # ...having just passed the entrance, or another door out just opened
+            if self._came_from_entrance(device_name) or self._exit_door_opened():
                 self.inside.set(0)
                 self._set_outside(device_name)
             else:
@@ -247,6 +250,10 @@ class UserPresense:
             return True
         seen = self.near_entrance_at.get(device_name)
         return seen is not None and time.monotonic() - seen <= self.exit_entrance_window
+
+    def _exit_door_opened(self):
+        opened = self.exit_door_at()
+        return opened is not None and time.monotonic() - opened <= self.exit_entrance_window
 
     def reset_outside_timer(self):
         if self.timer:
@@ -284,7 +291,7 @@ class GroupPresense:
 class ESPresense(Service):
     def __init__(self, service: 'MQTT', inside_room, outside_room, outside_reset_time=3, outside_distance=3,
                  exit_entrance_distance=None, exit_entrance_window=180, groups=None,
-                 publish_groups=(), also_home=None, closeby_distance=None, closeby_hold=10):
+                 publish_groups=(), also_home=None, closeby_distance=None, closeby_hold=10, exit_doors=()):
         logger.info(f"Creating ESPresense (Inside room: {inside_room}, Outside room: {outside_room})")
         
         self.mqtt = service
@@ -296,6 +303,14 @@ class ESPresense(Service):
         self.exit_entrance_window = exit_entrance_window
         self.closeby_distance = closeby_distance
         self.closeby_hold = closeby_hold
+
+        # other doors out, that don't pass the inside sensor: [{topic, open}] – open is the payload that says so
+        self.exit_door_at = None    # when one last opened
+        self.exit_doors = {}        # topic -> is it open (not listed until it's first heard)
+        for door in exit_doors:
+            self.mqtt.topics.add(door["topic"])
+            self.mqtt.listener.filter(f"^{re.escape(door['topic'])} (.*)$").register(
+                lambda line, match, door=door: self._on_exit_door(door["topic"], match.strip() == str(door["open"])))
 
         self.sensors = {}
         self.groups = {name: GroupPresense(name, ids, service if name in publish_groups else None)
@@ -340,12 +355,20 @@ class ESPresense(Service):
         if name not in self.sensors:
             self.sensors[name]  = UserPresense(self.mqtt, name, self.inside_room, self.outside_room, self.outside_reset_time, self.outside_distance,
                                                self.exit_entrance_distance, self.exit_entrance_window,
-                                               closeby_distance=self.closeby_distance, closeby_hold=self.closeby_hold)
+                                               closeby_distance=self.closeby_distance, closeby_hold=self.closeby_hold,
+                                               exit_door_at=lambda: self.exit_door_at)
             self.sensors[name].inside.on_set(self.update_anybody_sensor)
             self.sensors[name].outside.on_set(self.update_anybody_sensor)
 
         return self.sensors[name]
         
+    def _on_exit_door(self, topic, is_open):
+        # only the moment it opens: not how it stands at the start (retained), nor the same state said again
+        if is_open and self.exit_doors.get(topic) is False:
+            self.exit_door_at = time.monotonic()
+            logger.info("Exit door opened: %s", topic)
+        self.exit_doors[topic] = is_open
+
     def _on_others_home(self, line, match):
         self.others_home = match == "true"
         self.update_anybody_sensor()
